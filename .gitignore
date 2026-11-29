@@ -5,3 +5,4 @@ __pycache__/
 venv/
 checkpoints/
 __pycache__/
+results/agent_state.json

@@ -1,0 +1,560 @@
+diff --git a/defilend/CONNECT_AUTO_DEFI.md b/defilend/CONNECT_AUTO_DEFI.md
+new file mode 100644
+index 0000000..df5d7e5
+--- /dev/null
++++ b/defilend/CONNECT_AUTO_DEFI.md
+@@ -0,0 +1,47 @@
++# Connecting the auto_defi thesis agent to DefiLend
++
++The trained agent (left part, PyTorch) runs in a small Python server. The DefiLend backend
++asks it for one decision per wallet and turns the answer into an unsigned transaction.
++
++```
++DefiLend app (React) ──> backend (Node) ──HTTP──> serve_policy.py ──> policy.py ──> final.pt
++                         reads position, price,      one LivePolicy per wallet,
++                         CS; prepares the tx          mask 1.05 + R shield with memory
++```
++
++## Run it (local, against the contracts already on Sepolia)
++
++0. **Sepolia addresses + ABIs** (once): `cd contracts && npx hardhat compile && npx hardhat run scripts/export_sepolia.ts`
++   (copies `deployments/sepolia.json` and the ABIs into `backend/src/generated` and `frontend/src/generated`; deploys nothing).
++
++1. **Agent server** (auto_defi repo, venv active):
++   ```bash
++   python serve_policy.py          # cs_only_seed42_env4, shield ON, http://127.0.0.1:8765
++   curl http://127.0.0.1:8765/health
++   ```
++2. **Backend**: add to `backend/.env`
++   ```
++   AUTO_DEFI_URL=http://127.0.0.1:8765
++   ```
++   then `npm run build` (type check) and start the backend as usual.
++   Without `AUTO_DEFI_URL` the original `policy.json` agent runs (nothing else changes).
++3. **Check**: `GET /api/v1/agent/status` shows `"model": "auto_defi"` and the run name;
++   the Analytics page agent card shows R as a percent and the shield state.
++
++## What changed in this repo
++
++| File | Change |
++|---|---|
++| `contracts/scripts/export_sepolia.ts` | new: export the existing Sepolia deployment + ABIs to backend/frontend without deploying |
++| `backend/src/services/agent/autoDefiAgent.ts` | new: position in 6 token slots (wallet/collateral/debt × WETH/USDC), CS from indexed history, calls `/decide`, maps the 9 actions to `transactionService.prepare` |
++| `backend/src/services/agent/agentService.ts` | uses `autoDefiAgent` when `AUTO_DEFI_URL` is set; `dailyPrices` exported |
++| `backend/src/controllers/agentController.ts`, `routes/index.ts` | `status` is async now |
++| `frontend/src/types/index.ts`, `components/AgentCard.tsx` | R shown as "chance of liquidation in 5 days" + shield badge; asset taken from the recommendation (USDC collateral / WETH debt possible) |
++
++## Known differences between the simulator and the chain (report in the thesis)
++
++- **Interest rates:** the simulator uses a CS-based borrow rate (2% + 6% × (1 − CS)); the contracts use their own rate curves.
++- **USDC liquidation threshold:** simulator 0.80, contracts 0.85 (identical for WETH collateral + USDC debt).
++- **Credit score:** live CS uses the backend's on-chain history formula (same four ingredients: liquidations, LTV, repayment, age), not the 445-wallet normalisation used in training.
++- **Wallet ETH** means WETH tokens; native ETH must be wrapped first.
++- **Volatility** is warmed up from the backend's daily price snapshots; with fewer than 7 days it starts from the training average.
+diff --git a/defilend/backend/src/controllers/agentController.ts b/defilend/backend/src/controllers/agentController.ts
+index 0f536ac..8a25d87 100644
+--- a/defilend/backend/src/controllers/agentController.ts
++++ b/defilend/backend/src/controllers/agentController.ts
+@@ -2,8 +2,8 @@ import type { Request, Response } from "express";
+ import { agentService } from "../services/agent/agentService";
+ 
+ export const agentController = {
+-  status(_req: Request, res: Response) {
+-    res.json(agentService.status());
++  async status(_req: Request, res: Response) {
++    res.json(await agentService.status());
+   },
+ 
+   async signals(req: Request, res: Response) {
+diff --git a/defilend/backend/src/routes/index.ts b/defilend/backend/src/routes/index.ts
+index 6ca75d8..0e203fe 100644
+--- a/defilend/backend/src/routes/index.ts
++++ b/defilend/backend/src/routes/index.ts
+@@ -41,7 +41,7 @@ router.get("/user/:address/yield-history", validateParams(addressParams), asyncH
+ router.post("/user/:address/simulate", validateParams(addressParams), validateBody(simulateSchema), asyncHandler(analyticsController.simulate));
+ 
+ // ---- proactive risk agent (advisory: returns unsigned transactions, never holds keys)
+-router.get("/agent/status", agentController.status);
++router.get("/agent/status", asyncHandler(agentController.status));
+ router.get("/user/:address/agent/signals", validateParams(addressParams), asyncHandler(agentController.signals));
+ router.post("/user/:address/agent/recommend", txLimiter, validateParams(addressParams), asyncHandler(agentController.recommend));
+ 
+diff --git a/defilend/backend/src/services/agent/agentService.ts b/defilend/backend/src/services/agent/agentService.ts
+index ee0c210..fb633c1 100644
+--- a/defilend/backend/src/services/agent/agentService.ts
++++ b/defilend/backend/src/services/agent/agentService.ts
+@@ -353,6 +353,7 @@ import {
+   ACTIONS, AgentAction, CreditInputs, Layer, PolicyConstants, Position,
+   actionAmounts, actionMask, buildFeatures, creditComponents, decodeLayer, forward, greedyAction, riskComponents, riskSignal, signalsFor,
+ } from "./core";
++import { autoDefiAgent } from "./autoDefiAgent";
+ 
+ /**
+  * Proactive risk agent at deployment (thesis §5.9).
+@@ -408,7 +409,7 @@ const DAY_MS = 86_400_000;
+ const dayKey = (t: number) => new Date(t).toISOString().slice(0, 10);
+ 
+ /** Daily WETH closes (last snapshot per UTC day) followed by the current oracle price. */
+-async function dailyPrices(asset: string, nowPrice: number, need: number): Promise<{ prices: number[]; days: number }> {
++export async function dailyPrices(asset: string, nowPrice: number, need: number): Promise<{ prices: number[]; days: number }> {
+   const since = new Date(Date.now() - (need + 2) * DAY_MS);
+   const snaps = await RateSnapshot.find({ asset, timestamp: { $gte: since } }).sort({ timestamp: 1 }).select("timestamp priceUSD").lean();
+   const byDay = new Map<string, number>();
+@@ -595,7 +596,9 @@ function explain(action: AgentAction, s: AgentSignals, q: Record<string, number>
+ }
+ 
+ export const agentService = {
++  /** auto_defi (thesis) agent when AUTO_DEFI_URL is set, otherwise the built-in policy.json agent */
+   status() {
++    if (autoDefiAgent.enabled()) return autoDefiAgent.status();
+     const p = loadPolicy();
+     if (!p) return { loaded: false, reason: "no policy exported — run `python -m defilend_rl.export --run <run dir>` in agent/" };
+     return {
+@@ -610,13 +613,15 @@ export const agentService = {
+     };
+   },
+ 
+-  async signals(address: string): Promise<AgentSignals> {
++  async signals(address: string): Promise<unknown> {
++    if (autoDefiAgent.enabled()) return autoDefiAgent.signals(address);
+     const policy = loadPolicy();
+     if (!policy) throw unavailable("agent policy not loaded");
+     return (await computeSignals(address, policy)).signals;
+   },
+ 
+-  async recommend(address: string) {
++  async recommend(address: string): Promise<unknown> {
++    if (autoDefiAgent.enabled()) return autoDefiAgent.recommend(address);
+     const policy = loadPolicy();
+     if (!policy) throw unavailable("agent policy not loaded");
+     const k = policy.file.constants;
+diff --git a/defilend/backend/src/services/agent/autoDefiAgent.ts b/defilend/backend/src/services/agent/autoDefiAgent.ts
+new file mode 100644
+index 0000000..9fca8f1
+--- /dev/null
++++ b/defilend/backend/src/services/agent/autoDefiAgent.ts
+@@ -0,0 +1,286 @@
++import { resolveReserve } from "../../config/deployment";
++import { marketService } from "../marketService";
++import { userService, UserView } from "../userService";
++import { transactionService } from "../transactionService";
++import { logger } from "../../utils/logger";
++import { unavailable } from "../../utils/errors";
++import { creditComponents, PolicyConstants } from "./core";
++import { creditInputs, dailyPrices, recordDailyRisk } from "./agentService";
++
++/**
++ * auto_defi agent (thesis left part) behind the DefiLend agent card.
++ *
++ * The trained PyTorch agent runs in its own small Python server (`serve_policy.py` in the auto_defi repo),
++ * which wraps `policy.py` — the exact decision code that `test_policy.py` checked against the thesis
++ * evaluation (same action on every step). This file only:
++ *
++ *   1. reads the borrower's WETH/USDC position, the oracle price and the daily price history
++ *   2. computes CS from the wallet's indexed history (same four ingredients as the thesis CS)
++ *   3. asks the Python server for ONE action (0-8) — it applies the 1.05 mask and the R shield with memory
++ *   4. turns the action into UNSIGNED calldata via transactionService.prepare (the wallet signs)
++ *
++ * Turned on by AUTO_DEFI_URL (e.g. http://127.0.0.1:8765). When it is not set, the original agent runs.
++ */
++
++export const AUTO_DEFI_ACTIONS = [
++  "deposit_ETH", "withdraw_ETH", "borrow_ETH", "repay_ETH",
++  "deposit_USDC", "withdraw_USDC", "borrow_USDC", "repay_USDC",
++  "hold",
++] as const;
++
++/** credit constants: same values as agent/configs/experiment.toml [signals.credit] */
++const CREDIT: PolicyConstants["credit"] = {
++  w_liquidations: 0.35, w_ltv: 0.25, w_repayment: 0.25, w_age: 0.15,
++  max_liquidations: 3, ltv_ref_max: 0.8, age_ref_days: 365, ltv_window_steps: 90, neutral: 0.5,
++};
++const WARM_UP_DAYS = 60;
++const SAFETY_MIN_HF = 1.05;
++const TIMEOUT_MS = 8000;
++
++type Kind = "deposit" | "withdraw" | "borrow" | "repay";
++const KIND_TO_PREPARE: Record<Kind, "supply" | "withdraw" | "borrow" | "repay"> = {
++  deposit: "supply", withdraw: "withdraw", borrow: "borrow", repay: "repay",
++};
++
++interface Decision {
++  action: number;
++  action_name: string;
++  asset: "ETH" | "USDC" | null;
++  action_type: Kind | null;
++  amount: number;
++  R: number;
++  health_factor: number;
++  shield_on: boolean;
++  changed_by_shield: boolean;
++  q_values: number[];
++  mask: boolean[];
++  run: string;
++  new_day: boolean;
++  warmed_up: boolean;
++  agent_day: number;
++  shield_rule: { on_R: number; off_R: number; days: number };
++}
++
++export interface AutoDefiPosition {
++  wallet_ETH: number;
++  wallet_USDC: number;
++  collat_ETH: number;
++  collat_USDC: number;
++  debt_ETH: number;
++  debt_USDC: number;
++}
++
++const baseUrl = () => (process.env.AUTO_DEFI_URL || "").replace(/\/+$/, "");
++let lastHealth: { ok: boolean; run?: string; shield?: Decision["shield_rule"]; error?: string; at: number } | null = null;
++
++async function call<T>(pathName: string, body?: unknown): Promise<T> {
++  const res = await fetch(baseUrl() + pathName, {
++    method: body === undefined ? "GET" : "POST",
++    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
++    body: body === undefined ? undefined : JSON.stringify(body),
++    signal: AbortSignal.timeout(TIMEOUT_MS),
++  });
++  const json = (await res.json()) as T & { error?: string };
++  if (!res.ok) throw new Error(json.error || `auto_defi server answered ${res.status}`);
++  return json;
++}
++
++/** WETH/USDC position in TOKEN units, in the agent's six slots. Other assets are outside the model. */
++export function autoDefiPosition(view: UserView, weth: string, usdc: string): { pos: AutoDefiPosition; reasons: string[] } {
++  const reasons: string[] = [];
++  const pos: AutoDefiPosition = { wallet_ETH: 0, wallet_USDC: 0, collat_ETH: 0, collat_USDC: 0, debt_ETH: 0, debt_USDC: 0 };
++  for (const s of view.supplies) {
++    if (s.asset !== weth && s.asset !== usdc) {
++      if (s.amountUSD > 1) reasons.push(`${s.symbol} supply is outside the agent's WETH/USDC model`);
++    } else if (!s.usageAsCollateralEnabled) {
++      if (s.amountUSD > 1) reasons.push(`${s.symbol} supply is not enabled as collateral (the agent treats every deposit as collateral)`);
++    } else if (s.asset === weth) pos.collat_ETH = s.amountFormatted;
++    else pos.collat_USDC = s.amountFormatted;
++  }
++  for (const b of view.borrows) {
++    if (b.asset === weth) pos.debt_ETH = b.amountFormatted;
++    else if (b.asset === usdc) pos.debt_USDC = b.amountFormatted;
++    else if (b.amountUSD > 1) reasons.push(`${b.symbol} debt is outside the agent's WETH/USDC model`);
++  }
++  const wallet = (a: string) => view.wallet.find((w) => w.asset === a)?.balanceFormatted ?? 0;
++  pos.wallet_ETH = wallet(weth); // WETH token balance (native ETH must be wrapped first)
++  pos.wallet_USDC = wallet(usdc);
++  return { pos, reasons };
++}
++
++function toDecimalString(x: number, decimals: number): string {
++  const d = Math.min(decimals, 12);
++  const f = Math.floor(x * 10 ** d) / 10 ** d;
++  return f.toFixed(d).replace(/\.?0+$/, "");
++}
++
++function explain(d: Decision, cs: number): string {
++  const hf = d.health_factor >= 100 ? "no debt" : `H = ${d.health_factor.toFixed(2)}`;
++  const risk = `chance of liquidation in the next 5 days R = ${(d.R * 100).toFixed(2)}%`;
++  const shield = d.shield_on
++    ? d.changed_by_shield
++      ? " The safety shield is ON (R was above 5% recently), so it blocked the agent's riskier first choice."
++      : " The safety shield is ON: borrow and withdraw are blocked until R stays low for 5 days."
++    : "";
++  const what = d.action_type === null ? "no change is needed" : `${d.action_type} ${d.amount.toPrecision(4)} ${d.asset === "ETH" ? "WETH" : "USDC"}`;
++  return `${hf}; ${risk}; credit score ${cs.toFixed(2)}. The agent prefers: ${what}.${shield}`;
++}
++
++export const autoDefiAgent = {
++  enabled(): boolean {
++    return baseUrl() !== "";
++  },
++
++  async status() {
++    try {
++      const h = await call<{ ok: boolean; run: string; shield: Decision["shield_rule"] }>("/health");
++      lastHealth = { ok: true, run: h.run, shield: h.shield, at: Date.now() };
++    } catch (err) {
++      lastHealth = { ok: false, error: (err as Error).message, at: Date.now() };
++    }
++    if (!lastHealth.ok) {
++      return { loaded: false, reason: `auto_defi agent server not reachable at ${baseUrl()} (${lastHealth.error}). Start it with: python serve_policy.py` };
++    }
++    const run = lastHealth.run ?? "";
++    const seed = Number(run.match(/_seed(\d+)/)?.[1] ?? NaN);
++    return {
++      loaded: true,
++      variant: run.split("_seed")[0],
++      backend: "torch",
++      seed: Number.isFinite(seed) ? seed : undefined,
++      episodes: 1000,
++      thesis_grade: true,
++      label: `auto_defi thesis agent (${run}) + R safety shield`,
++      run,
++      shield: lastHealth.shield,
++      actions: AUTO_DEFI_ACTIONS,
++      safetyMinHealthFactor: SAFETY_MIN_HF,
++      model: "auto_defi",
++    };
++  },
++
++  /** signals + the agent's decision for this wallet (no transaction prepared) */
++  async decide(address: string) {
++    const weth = resolveReserve("WETH");
++    const usdc = resolveReserve("USDC");
++    if (!weth || !usdc) throw unavailable("deployment has no WETH/USDC reserves");
++    const [view, markets] = await Promise.all([userService.getUser(address, true), marketService.getMarkets()]);
++    const mW = markets.find((m) => m.address === weth.underlying.toLowerCase());
++    const mU = markets.find((m) => m.address === usdc.underlying.toLowerCase());
++    if (!mW || !mU) throw unavailable("WETH/USDC markets unavailable");
++
++    const { pos, reasons } = autoDefiPosition(view, mW.address, mU.address);
++    const price = mW.oraclePriceUSD || mW.priceUSD; // the protocol's own price drives H
++    const hist = await dailyPrices(mW.address, price, WARM_UP_DAYS);
++    const closes = hist.prices.slice(0, -1); // without today (today = live price)
++
++    const collUsd = pos.collat_ETH * price + pos.collat_USDC;
++    const debtUsd = pos.debt_ETH * price + pos.debt_USDC;
++    const ltv = collUsd > 0 ? debtUsd / collUsd : 0;
++    const ci = await creditInputs(address, ltv, CREDIT);
++    const cc = creditComponents(ci, CREDIT);
++
++    const degraded: string[] = [];
++    if (hist.days < 7) degraded.push(`only ${hist.days} day(s) of price history: volatility starts from the training average`);
++
++    let decision: Decision | null = null;
++    if (reasons.length === 0) {
++      decision = await call<Decision>("/decide", {
++        user: address.toLowerCase(),
++        date: new Date().toISOString().slice(0, 10),
++        eth_price: price,
++        position: pos,
++        credit_score: cc.score,
++        price_history: closes,
++      });
++      void recordDailyRisk(address, ltv, view.healthFactor);
++    } else {
++      degraded.push("position uses assets outside the WETH/USDC model: no action is recommended");
++    }
++
++    const R = decision?.R ?? 0;
++    const signals = {
++      address: address.toLowerCase(),
++      healthFactor: view.healthFactor,
++      risk: {
++        model: "auto_defi" as const,
++        value: R,
++        high: decision?.shield_on ?? false,
++        threshold: decision?.shield_rule.on_R ?? 0.05,
++        components: { health: R, volatility: 0, utilization: 0 },
++        healthDeficit: 0,
++        volatilityScaled: 0,
++        utilization: mU.utilization,
++        priceHistoryDays: hist.days,
++        degraded,
++        shieldOn: decision?.shield_on ?? false,
++        agentHealthFactor: decision?.health_factor ?? null,
++      },
++      credit: { score: cc.score, components: { liquidations: cc.liquidations, ltv: cc.ltv, repayment: cc.repayment, age: cc.age }, inputs: ci, sources: ci.sources },
++      position: { ...pos, wethPrice: price, credit: cc.score },
++      scope: { supported: reasons.length === 0, reasons },
++      timestamp: Date.now(),
++    };
++    return { signals, decision, reserves: { weth, usdc }, price };
++  },
++
++  async signals(address: string) {
++    return (await this.decide(address)).signals;
++  },
++
++  async recommend(address: string) {
++    const policy = await this.status();
++    if (!policy.loaded) throw unavailable(policy.reason ?? "auto_defi agent not available");
++    const { signals, decision, reserves, price } = await this.decide(address);
++    const base = { policy, signals, advisory: "Advisory only. You review and sign every transaction in your own wallet; the agent never holds keys." };
++    if (!decision) return { ...base, recommendation: null, reason: signals.scope.reasons.join("; ") };
++
++    const autoDefi = {
++      run: decision.run,
++      action: decision.action,
++      actionName: decision.action_name,
++      shieldOn: decision.shield_on,
++      changedByShield: decision.changed_by_shield,
++      R: decision.R,
++      newDay: decision.new_day,
++      agentDay: decision.agent_day,
++      q: Object.fromEntries(AUTO_DEFI_ACTIONS.map((n, i) => [n, decision.q_values[i]])),
++      mask: Object.fromEntries(AUTO_DEFI_ACTIONS.map((n, i) => [n, decision.mask[i]])),
++    };
++    const reason = explain(decision, signals.credit.score);
++    if (decision.action_type === null || decision.asset === null) {
++      return { ...base, autoDefi, recommendation: { action: "hold" as const, reason } };
++    }
++
++    const kind = decision.action_type;
++    const symbol = decision.asset === "ETH" ? "WETH" : "USDC";
++    const reserve = symbol === "WETH" ? reserves.weth : reserves.usdc;
++    const amountStr = toDecimalString(decision.amount, reserve.decimals);
++    let prepared;
++    try {
++      prepared = await transactionService.prepare({ action: KIND_TO_PREPARE[kind], user: address, asset: symbol, amount: amountStr });
++    } catch (err) {
++      logger.warn({ err: (err as Error).message, action: decision.action_name, amountStr }, "auto_defi recommendation could not be prepared");
++      return { ...base, autoDefi, recommendation: { action: "hold" as const, reason: `The agent chose ${decision.action_name}, but it could not be prepared on-chain (${(err as Error).message}); holding instead.` } };
++    }
++    // belt and braces: the 1.05 floor, checked again on the protocol's own projection
++    const after = prepared.projection?.healthFactorAfter;
++    if ((kind === "borrow" || kind === "withdraw") && after !== null && after !== undefined && after < SAFETY_MIN_HF) {
++      return { ...base, autoDefi, recommendation: { action: "hold" as const, reason: `Blocked: projected H ${after.toFixed(3)} would fall below the ${SAFETY_MIN_HF} safety floor.` } };
++    }
++    return {
++      ...base,
++      autoDefi,
++      recommendation: {
++        action: kind,
++        asset: symbol,
++        amount: amountStr,
++        amountUSD: symbol === "WETH" ? decision.amount * price : decision.amount,
++        healthFactorBefore: signals.healthFactor,
++        healthFactorAfter: after ?? null,
++        reason,
++        prepared, // { approval?, tx } — unsigned; the wallet signs
++      },
++    };
++  },
++};
+diff --git a/defilend/contracts/scripts/export_sepolia.ts b/defilend/contracts/scripts/export_sepolia.ts
+new file mode 100644
+index 0000000..4045265
+--- /dev/null
++++ b/defilend/contracts/scripts/export_sepolia.ts
+@@ -0,0 +1,35 @@
++/**
++ * Copies the EXISTING Sepolia deployment (deployments/sepolia.json) + contract ABIs into
++ * backend/src/generated and frontend/src/generated, WITHOUT deploying anything.
++ * Use it to run the app against the contracts that are already on Sepolia.
++ *
++ *   npx hardhat compile
++ *   npx hardhat run scripts/export_sepolia.ts
++ */
++import { artifacts } from "hardhat";
++import * as fs from "fs";
++import * as path from "path";
++
++const ABI_NAMES = [
++  "LendingPool", "AToken", "VariableDebtToken", "PriceOracle", "ChainlinkPriceOracle", "MockAggregatorV3",
++  "AclManager", "ProtocolDataProvider", "DefaultInterestRateStrategy", "MockERC20", "MockWETH",
++];
++
++async function main() {
++  const src = path.join(__dirname, "..", "deployments", "sepolia.json");
++  const deployment = JSON.parse(fs.readFileSync(src, "utf8"));
++  const abis: Record<string, unknown> = {};
++  for (const n of ABI_NAMES) abis[n] = (await artifacts.readArtifact(n)).abi;
++
++  for (const t of [path.join(__dirname, "..", "..", "backend", "src", "generated"), path.join(__dirname, "..", "..", "frontend", "src", "generated")]) {
++    fs.mkdirSync(path.join(t, "abis"), { recursive: true });
++    fs.writeFileSync(path.join(t, "deployment.sepolia.json"), JSON.stringify(deployment, null, 2));
++    for (const n of ABI_NAMES) fs.writeFileSync(path.join(t, "abis", `${n}.json`), JSON.stringify(abis[n], null, 2));
++    console.log(`Exported Sepolia deployment + ABIs to ${t}`);
++  }
++}
++
++main().catch((err) => {
++  console.error(err);
++  process.exitCode = 1;
++});
+diff --git a/defilend/frontend/src/components/AgentCard.tsx b/defilend/frontend/src/components/AgentCard.tsx
+index 3ab6206..68cf342 100644
+--- a/defilend/frontend/src/components/AgentCard.tsx
++++ b/defilend/frontend/src/components/AgentCard.tsx
+@@ -25,7 +25,32 @@ function riskLevel(r: number, threshold: number): { label: string; cls: string;
+ }
+ 
+ /** R ∈ [0, 1] as a meter with the high-risk threshold marked, plus its three weighted components. */
++function AutoDefiRiskMeter({ s }: { s: AgentRecommendation["signals"] }) {
++  const r = s.risk;
++  const on = !!r.shieldOn;
++  return (
++    <div>
++      <div className="flex items-end justify-between">
++        <div>
++          <div className="text-xs font-medium uppercase tracking-wide muted">Chance of liquidation in the next 5 days (R)</div>
++          <div className="mt-1 flex items-baseline gap-2">
++            <span className="text-3xl font-bold tabular-nums" data-testid="agent-risk">{(r.value * 100).toFixed(2)}%</span>
++            <Badge tone={on ? "amber" : "blue"}>{on ? "safety shield ON" : "shield off"}</Badge>
++          </div>
++        </div>
++        <div className="text-right text-xs muted">
++          H = <span className="font-semibold text-current">{formatHealthFactor(s.healthFactor)}</span>
++        </div>
++      </div>
++      <p className="mt-2 text-xs muted">
++        Shield turns ON when R &gt; {(r.threshold * 100).toFixed(0)}% (borrow and withdraw blocked) and OFF only after R stays low for 5 days.
++      </p>
++    </div>
++  );
++}
++
+ function RiskMeter({ s }: { s: AgentRecommendation["signals"] }) {
++  if (s.risk.model === "auto_defi") return <AutoDefiRiskMeter s={s} />;
+   const r = s.risk;
+   const lvl = riskLevel(r.value, r.threshold);
+   const parts: Array<{ key: string; label: string; v: number; cls: string }> = [
+@@ -147,7 +172,13 @@ export function AgentCard() {
+   }
+   const d = rec.data;
+   const r = d?.recommendation;
+-  const copy = r ? ACTION_COPY[r.action] : null;
++  const base = r ? ACTION_COPY[r.action] : null;
++  const asset = r?.asset ?? base?.asset;
++  const VERB: Record<string, string> = { deposit: "Add", withdraw: "Withdraw", borrow: "Borrow", repay: "Repay" };
++  const NOUN: Record<string, string> = { deposit: "collateral", withdraw: "collateral", borrow: "", repay: "debt" };
++  const copy = base && r && d?.autoDefi && base.modal && asset
++    ? { ...base, asset, verb: `${VERB[r.action]} ${asset} ${NOUN[r.action]}`.trim() }
++    : base;
+   const market = copy?.asset ? markets.data?.find((m) => m.symbol === copy.asset) : undefined;
+ 
+   return (
+@@ -205,6 +236,12 @@ export function AgentCard() {
+               )}
+             </div>
+             <p className="mt-2 text-[11px] muted">
++              {d.autoDefi && (
++                <>
++                  Agent {d.autoDefi.run} chose {d.autoDefi.actionName}
++                  {d.autoDefi.changedByShield ? " (shield replaced a riskier first choice)" : ""}.{" "}
++                </>
++              )}
+               {d.advisory} Policy: {status.data?.variant} · {status.data?.backend} · seed {status.data?.seed} · {status.data?.episodes} training episodes.
+               {!status.data?.thesis_grade && " This is a sanity-check model, not the thesis result."}
+             </p>
+diff --git a/defilend/frontend/src/types/index.ts b/defilend/frontend/src/types/index.ts
+index aee1317..8431122 100644
+--- a/defilend/frontend/src/types/index.ts
++++ b/defilend/frontend/src/types/index.ts
+@@ -362,6 +362,9 @@ export interface AgentSignals {
+     utilization: number;
+     priceHistoryDays: number;
+     degraded: string[];
++    /** "auto_defi": value = chance of liquidation in the next 5 days (thesis agent) */
++    model?: "auto_defi";
++    shieldOn?: boolean;
+   };
+   credit: { score: number; components: { liquidations: number; ltv: number; repayment: number; age: number } };
+   scope: { supported: boolean; reasons: string[] };
+@@ -374,6 +377,17 @@ export interface AgentRecommendation {
+   q?: Record<AgentActionName, number>;
+   mask?: Record<AgentActionName, boolean>;
+   reason?: string;
++  /** set when the auto_defi thesis agent (9 actions, R shield) answered */
++  autoDefi?: {
++    run: string;
++    action: number;
++    actionName: string;
++    shieldOn: boolean;
++    changedByShield: boolean;
++    R: number;
++    q: Record<string, number>;
++    mask: Record<string, boolean>;
++  };
+   recommendation: null | {
+     action: AgentActionName;
+     asset?: "WETH" | "USDC";
